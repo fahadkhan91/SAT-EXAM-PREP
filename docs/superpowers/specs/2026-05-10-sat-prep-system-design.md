@@ -13,6 +13,8 @@ A full-stack web application that combines a structured SAT question bank, adapt
 
 The system tracks not just right/wrong answers but timing psychology, careless mistake patterns, fatigue curves, and compares performance against elite 1600-scorer benchmarks — generating Claude-powered actionable coaching after every exam.
 
+**Question sources:** College Board 8 official Digital SAT practice tests (pre-seeded) + Khan Academy SAT practice materials (imported via PDF upload pipeline) + admin-uploaded custom worksheets and past papers.
+
 ---
 
 ## 2. Stack
@@ -98,9 +100,12 @@ explanation          text
 recommended_time_secs int             -- per-question target time (e.g. 70s)
 initial_difficulty   enum(easy, medium, hard, killer)
 adaptive_difficulty  float (0.0–1.0) -- recalculated after each exam
+module_target        enum(module_1, module_2_standard, module_2_hard, any)
+                                     -- which module this question is suited for
+position_hint        int              -- approximate position within module (1=early/easy, 27=late/hard)
 times_seen           int DEFAULT 0
 times_correct        int DEFAULT 0
-source               varchar          -- "College Board PT3", "Uploaded: worksheet.pdf"
+source               varchar          -- "College Board PT3", "Khan Academy", "Uploaded: worksheet.pdf"
 source_page          int              -- PDF page number if extracted
 is_active            bool DEFAULT true -- soft delete
 embedding            vector(1536)     -- pgvector: text-embedding-3-small
@@ -111,19 +116,41 @@ approved_by          uuid FK→users
 
 ### 4.3 exams
 ```
-id               uuid PK
-user_id          uuid FK→users
-type             enum(full, math_only, english_only, quick_practice, simulation)
-status           enum(active, completed, abandoned)
-started_at       timestamp
-completed_at     timestamp
-math_score       int (200–800)
-english_score    int (200–800)
-total_score      int (400–1600)
-time_limit_secs  int
-module_2_difficulty enum(standard, hard)  -- adaptive SAT module 2
-metadata         jsonb                     -- exam config snapshot
+id                    uuid PK
+user_id               uuid FK→users
+type                  enum(full, math_only, english_only, quick_practice, simulation)
+status                enum(active, completed, abandoned)
+started_at            timestamp
+completed_at          timestamp
+math_score            int (200–800)
+english_score         int (200–800)
+total_score           int (400–1600)
+
+-- Module tracking (mirrors real Digital SAT structure)
+rw_m1_raw_score       int              -- RW Module 1 raw (0–27)
+rw_m2_path            enum(standard, hard)
+rw_m2_raw_score       int              -- RW Module 2 raw (0–27)
+math_m1_raw_score     int              -- Math Module 1 raw (0–22)
+math_m2_path          enum(standard, hard)
+math_m2_raw_score     int              -- Math Module 2 raw (0–22)
+score_table_ref       varchar          -- which CB conversion table used (e.g. "PT5")
+
+metadata              jsonb            -- exam config snapshot
 ```
+
+### 4.8 score_conversion_tables
+```
+id            uuid PK
+source        varchar          -- "CB_PT1" through "CB_PT8" (College Board Practice Tests)
+section       enum(math, english)
+m2_path       enum(standard, hard)
+m1_raw        int              -- Module 1 raw score (0–27 RW / 0–22 Math)
+m2_raw        int              -- Module 2 raw score (0–27 RW / 0–22 Math)
+scaled_score  int              -- official College Board scaled score (200–800)
+
+-- Composite PK: (source, section, m2_path, m1_raw, m2_raw)
+```
+Pre-seeded from all 8 published College Board Digital SAT practice test answer key PDFs. One row per unique (m1_raw, m2_raw, path) combination. Scoring service looks up the row matching the student's actual module raws and path to produce a College Board-accurate section score.
 
 ### 4.4 exam_questions
 ```
@@ -195,19 +222,37 @@ updated_at    timestamp
 
 ### 5.1 Mock Exam Engine
 
+**Exact Digital SAT Module Structure (mirrors College Board format):**
+
+| Section | Module | Questions | Time | Notes |
+|---|---|---|---|---|
+| Reading & Writing | Module 1 | 27 | 32 min | Mixed easy→hard, all students |
+| Reading & Writing | Module 2 Hard | 27 | 32 min | If M1 raw ≥ 17/27 (~63%) |
+| Reading & Writing | Module 2 Standard | 27 | 32 min | If M1 raw < 17/27 |
+| *(10-min break)* | | | | |
+| Math | Module 1 | 22 | 35 min | Mixed easy→hard, all students |
+| Math | Module 2 Hard | 22 | 35 min | If M1 raw ≥ 14/22 (~64%) |
+| Math | Module 2 Standard | 22 | 35 min | If M1 raw < 14/22 |
+
+Module 2 path is determined the moment Module 1 is submitted — it is binary (hard or standard), not gradient. The threshold approximates College Board's undisclosed cutoff based on published practice test data.
+
+**Question Ordering within Each Module:**
+Questions are ordered easy → medium → hard within each module (matching real SAT structure). `position_hint` on the question record drives ordering: Module 1 spans positions 1–27, questions sorted ascending by position_hint. Module 2 (hard) draws from higher-difficulty pool; Module 2 (standard) from lower.
+
 **Exam Types:**
-- **Full SAT** — Reading & Writing (54q / 64min) + Math (44q / 70min), with 10-min break simulation
-- **Math Only** — 44 questions, 70 minutes
-- **English Only** — 54 questions, 64 minutes  
-- **Quick Practice** — user-defined: section, difficulty mix, question count
-- **Simulation Mode** — full-screen lock, no pause, adaptive Module 2, real SAT UX
+- **Full SAT** — RW Module 1 → (gate) → RW Module 2 + 10-min break + Math Module 1 → (gate) → Math Module 2
+- **Math Only** — Math Module 1 → (gate) → Math Module 2
+- **English Only** — RW Module 1 → (gate) → RW Module 2
+- **Quick Practice** — user-defined: section, difficulty mix, question count, no adaptive gating
+- **Simulation Mode** — full-screen lock, no pause, full adaptive module structure, official layout
 
 **Question Selection Algorithm:**
-1. Filter by section
-2. Enforce difficulty mix: ~35% easy, 40% medium, 25% hard/killer
+1. Filter by section and `module_target` (module_1 or module_2_standard/hard)
+2. Sort by `position_hint` ascending within module — easy→hard ordering preserved
 3. Deprioritise questions seen in last 3 exams by this user
-4. Weight towards weak tags from latest analytics snapshot
-5. For simulation mode: Module 2 difficulty adapts based on Module 1 performance
+4. For Module 1: weight towards weak tags from latest analytics snapshot
+5. For Module 2 hard: enforce minimum 40% hard/killer questions
+6. For Module 2 standard: enforce maximum 20% hard questions
 
 ### 5.2 Timer System
 
@@ -217,16 +262,37 @@ updated_at    timestamp
 - **Crash-safe**: reopening active exam restores remaining time from Redis
 - Frontend polls via Server-Sent Events (SSE) every second
 
-### 5.3 Weighted Scoring Engine
+### 5.3 Scoring Engine — Official College Board Conversion Tables
 
-| Difficulty | adaptive_difficulty | Weight |
-|---|---|---|
-| Easy | 0.0 – 0.4 | 1.0× |
-| Medium | 0.4 – 0.7 | 1.5× |
-| Hard | 0.7 – 0.85 | 2.0× |
-| Killer | 0.85 – 1.0 | 2.5× |
+The system does **not** use weighted multipliers. It replicates the real SAT scoring exactly using College Board's official raw→scaled score conversion tables from all 8 published Digital SAT practice tests.
 
-Weighted raw score per section mapped to 200–800 via a lookup table matching College Board official scaling curves. Score stored per exam_question row at submission time (snapshot, not recalculated).
+**How it works:**
+
+1. When a module is submitted, the service counts raw correct answers: `m1_raw` and `m2_raw` per section
+2. The Module 2 path (hard or standard) is already recorded on the exam row
+3. Service queries `score_conversion_tables` for a matching row:
+   ```sql
+   SELECT scaled_score FROM score_conversion_tables
+   WHERE section = $section
+     AND m2_path = $path
+     AND m1_raw = $m1_raw
+     AND m2_raw = $m2_raw
+     AND source = $table_ref
+   ```
+4. If exact match not found (edge case): interpolate between nearest two rows
+5. Section scores stored as `math_score` and `english_score` (200–800 each)
+6. `total_score = math_score + english_score` (400–1600)
+
+**Score range by module path:**
+
+| Path | Approx. Section Score Range |
+|---|---|
+| Hard Module 2 | ~550–800 |
+| Standard Module 2 | ~200–600 |
+
+**Score table rotation:** The system defaults to the PT5 conversion table (most representative mid-difficulty form). Admin can switch the active table reference per exam type in settings. This matches what College Board does — each real test sitting uses a specific form's table.
+
+**`score_contribution` on exam_questions:** Still recorded as 1 (correct) or 0 (incorrect) raw — no weights. The difficulty analytics (Layer 6 matrix, benchmarking) use `adaptive_difficulty` separately from scoring, keeping analytics and official scoring cleanly separated.
 
 ### 5.4 Recommended Time per Question
 
@@ -262,6 +328,17 @@ Upload PDF → Celery task queued → Detect type (text vs scanned)
   → Admin notified → Admin reviews, edits, approves in UI
   → On approval: embedding generated → stored in questions.embedding → question active
 ```
+
+### 6.1b Question Sources
+
+| Source | Method | Notes |
+|---|---|---|
+| College Board Practice Tests 1–8 | Pre-seeded JSON at setup | ~1,000+ questions, all sections. Publicly available from collegeboard.org |
+| Khan Academy SAT Practice | PDF upload via admin panel | Khan Academy provides free SAT worksheets and practice sets. Download as PDF from khanacademy.org/sat, upload to system. Automated scraping not used (ToS compliance) |
+| Custom worksheets / past papers | PDF upload via admin panel | Any SAT-format PDF — tutor worksheets, school papers, third-party books |
+| Manual entry | Admin question editor | Direct input for individual questions |
+
+Khan Academy content integrates through the same PDF extraction pipeline as any other upload — no special handling required. The `source` field on the question record stores `"Khan Academy"` for tracking.
 
 ### 6.2 Claude API Extraction Prompt
 
@@ -395,7 +472,8 @@ Per tag: accuracy 14 days ago vs accuracy today, computed from exam_questions jo
 - Reference sheet toggle (Math)
 - Passage annotation (highlight, strikethrough)
 - Answer review screen before section submit
-- Module 2 difficulty adapts: if Module 1 score ≥ 75% → hard Module 2, else → standard
+- Module 2 path determined by Module 1 raw score at submission: RW ≥ 17/27 → hard, Math ≥ 14/22 → hard (binary gate, identical to real SAT)
+- Calculator allowed on Math Module 2 only; reference sheet available both Math modules
 
 ---
 
@@ -490,16 +568,16 @@ PATCH  /api/questions/{id}
 
 | Phase | Scope |
 |---|---|
-| 1 | Repo init, Docker Compose, DB schema + migrations, auth |
-| 2 | Question bank seeder (College Board data), basic question CRUD |
-| 3 | Exam engine: create, answer, submit, score |
-| 4 | Timer system (Redis), simulation mode |
-| 5 | PDF extraction pipeline + admin review UI |
-| 6 | pgvector setup, embedding generation, duplicate detection |
-| 7 | Analytics engine (all 11 layers) |
-| 8 | Claude API integration (AI Coach + extraction structuring) |
-| 9 | Frontend: all 10 screens, responsive design |
-| 10 | Tests, logging, error handling, final polish |
+| 1 | Repo init, Docker Compose, DB schema + Alembic migrations, auth (JWT) |
+| 2 | Question bank seeder: College Board PT1–PT8 JSON + score_conversion_tables seeder |
+| 3 | Exact Digital SAT exam engine: 2-module adaptive structure, binary M2 gate, question ordering |
+| 4 | Official scoring via conversion table lookup; timer system (Redis/SSE); simulation mode |
+| 5 | PDF extraction pipeline (PyMuPDF + OCR + Claude structuring) + admin review UI |
+| 6 | Khan Academy PDF import support; pgvector setup, embeddings, duplicate detection |
+| 7 | Analytics engine (all 11 layers) + benchmark_data seeder |
+| 8 | Claude API integration: AI Coach recommendations + tactical strategy engine |
+| 9 | Frontend: all 10 screens, responsive (Next.js App Router + Tailwind) |
+| 10 | Tests (pytest + Playwright), structured logging, error handling, final polish |
 
 ---
 
@@ -509,3 +587,5 @@ PATCH  /api/questions/{id}
 - Real-time multiplayer / head-to-head exam mode
 - Payment / subscription system
 - Automated question generation (questions come from real SAT sources only)
+- Automated scraping of Khan Academy or any third-party site (ToS compliance — manual PDF upload used instead)
+- IRT (Item Response Theory) theta estimation — official CB conversion tables give equivalent accuracy without the complexity
